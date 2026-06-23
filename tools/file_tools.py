@@ -1347,12 +1347,19 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
 
 def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                new_string: str = None, replace_all: bool = False, patch: str = None,
+               line_range: list = None,
                task_id: str = "default", cross_profile: bool = False) -> str:
     """Patch a file using replace mode or V4A patch format.
 
     ``cross_profile`` opts out of the soft cross-Hermes-profile guard for
     targets under another profile's skills/plugins/cron/memories
     directory. Same shape as ``write_file``'s flag.
+
+    ``line_range`` optionally specifies [start_line, end_line] (1-indexed,
+    inclusive). When provided and ``old_string`` is not, the tool reads
+    those lines from the file on disk and uses the current content as the
+    ``old_string`` for fuzzy matching — saving tokens by avoiding verbatim
+    old-content reproduction.
     """
     # Check sensitive paths for both replace (explicit path) and V4A patch (extract paths)
     _paths_to_check = []
@@ -1434,8 +1441,46 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
             if mode == "replace":
                 if not path:
                     return tool_error("path required")
+                # line_range: auto-extract old_string from file on disk.
+                # This saves tokens by avoiding verbatim old-content
+                # reproduction in the LLM response — the agent only needs
+                # to know the line numbers (from a prior read_file call),
+                # not reproduce the content.
+                _lr = line_range
+                if _lr is not None:
+                    if not isinstance(_lr, list) or len(_lr) != 2:
+                        return tool_error(
+                            "line_range must be [start_line, end_line] "
+                            "(1-indexed, inclusive)")
+                    _start, _end = int(_lr[0]), int(_lr[1])
+                    if _start < 1 or _end < _start:
+                        return tool_error(
+                            f"line_range [{_start}, {_end}] invalid: "
+                            "start must be ≥ 1 and end must be ≥ start")
+                if _lr is not None and old_string is None:
+                    # Read the specified lines from disk, use as old_string.
+                    _replace_target = _path_to_resolved.get(path) or path
+                    try:
+                        _read_result = file_ops.read_file_raw(
+                            str(_replace_target))
+                    except Exception as _e:
+                        return tool_error(
+                            f"line_range read failed for {_replace_target!r}: "
+                            f"{_e}")
+                    if _read_result.error:
+                        return tool_error(
+                            f"line_range read failed for "
+                            f"{_replace_target!r}: {_read_result.error}")
+                    _lines = _read_result.content.splitlines(keepends=True)
+                    _total = len(_lines)
+                    if _end > _total:
+                        return tool_error(
+                            f"line_range [{_start}, {_end}] out of bounds "
+                            f"(file has {_total} lines)")
+                    old_string = "".join(_lines[_start - 1:_end])
                 if old_string is None or new_string is None:
-                    return tool_error("old_string and new_string required")
+                    return tool_error(
+                        "old_string (or line_range) and new_string required")
                 # Pass the resolved ABSOLUTE path to the shell layer so it
                 # operates on the exact file the tool layer resolved — the
                 # shell's own cwd may differ (worktree-cwd bug), and a relative
@@ -1638,7 +1683,11 @@ PATCH_SCHEMA = {
         "Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. "
         "Returns a unified diff. Auto-runs syntax checks after editing.\n\n"
         "REPLACE MODE (mode='replace', default): find a unique string and replace it. "
-        "REQUIRED PARAMETERS: mode, path, old_string, new_string.\n"
+        "REQUIRED PARAMETERS: mode, path, (old_string OR line_range), new_string.\n"
+        "When line_range=[start,end] is provided instead of old_string, the tool reads those "
+        "lines from the file on disk, uses the current content as the old_string for fuzzy "
+        "matching, then replaces with new_string. This saves tokens by avoiding verbatim "
+        "old-content reproduction — prefer line_range for edits of 10+ lines.\n"
         "PATCH MODE (mode='patch'): apply V4A multi-file patches for bulk changes. "
         "REQUIRED PARAMETERS: mode, patch."
     ),
@@ -1648,7 +1697,7 @@ PATCH_SCHEMA = {
             "mode": {
                 "type": "string",
                 "enum": ["replace", "patch"],
-                "description": "Edit mode. 'replace' (default): requires path + old_string + new_string. 'patch': requires patch content only.",
+                "description": "Edit mode. 'replace' (default): requires path + (old_string or line_range) + new_string. 'patch': requires patch content only.",
                 "default": "replace",
             },
             "path": {
@@ -1657,11 +1706,18 @@ PATCH_SCHEMA = {
             },
             "old_string": {
                 "type": "string",
-                "description": "REQUIRED when mode='replace'. Exact text to find and replace. Must be unique in the file unless replace_all=true. Include surrounding context lines to ensure uniqueness.",
+                "description": "REQUIRED when mode='replace' and line_range is not provided. Exact text to find and replace. Must be unique in the file unless replace_all=true. Include surrounding context lines to ensure uniqueness. Omit when using line_range instead.",
             },
             "new_string": {
                 "type": "string",
                 "description": "REQUIRED when mode='replace'. Replacement text. Pass empty string '' to delete the matched text.",
+            },
+            "line_range": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "Optional. Line range [start, end] (1-indexed, inclusive) to replace — an alternative to old_string that saves tokens. When provided, the tool reads lines start..end from the file on disk, extracts the current content, and uses it as the old_string for fuzzy matching. This avoids the LLM reproducing old content verbatim. Particularly valuable for edits spanning 10+ lines. When both old_string and line_range are present, old_string takes priority.",
             },
             "replace_all": {
                 "type": "boolean",
@@ -1738,7 +1794,9 @@ def _handle_patch(args, **kw):
     return patch_tool(
         mode=args.get("mode", "replace"), path=args.get("path"),
         old_string=args.get("old_string"), new_string=args.get("new_string"),
-        replace_all=args.get("replace_all", False), patch=args.get("patch"), task_id=tid,
+        replace_all=args.get("replace_all", False), patch=args.get("patch"),
+        line_range=args.get("line_range"),
+        task_id=tid,
         cross_profile=bool(args.get("cross_profile", False)),
     )
 
